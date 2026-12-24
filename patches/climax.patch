@@ -1,0 +1,654 @@
+diff --git a/configs/climate_projection.yaml b/configs/climate_projection.yaml
+index 633d772..221746c 100644
+--- a/configs/climate_projection.yaml
++++ b/configs/climate_projection.yaml
+@@ -1,23 +1,23 @@
+ seed_everything: 42
++ckpt_path: null
+ 
+ # ---------------------------- TRAINER -------------------------------------------
+ trainer:
+   default_root_dir: ${oc.env:AMLT_OUTPUT_DIR,/home/tungnd/ClimaX/exps/climate_projection_climax}
+ 
+-  precision: 16
++  precision: 16-mixed
+ 
+-  gpus: null
++  devices: 1
+   num_nodes: 1
+   accelerator: gpu
+-  strategy: ddp
++  strategy: auto
+ 
+   min_epochs: 1
+   max_epochs: 50
+   enable_progress_bar: true
+ 
+-  sync_batchnorm: True
++  sync_batchnorm: False
+   enable_checkpointing: True
+-  resume_from_checkpoint: null
+ 
+   # debugging
+   fast_dev_run: false
+diff --git a/configs/global_forecast_climax.yaml b/configs/global_forecast_climax.yaml
+index 01cd466..dae21d5 100644
+--- a/configs/global_forecast_climax.yaml
++++ b/configs/global_forecast_climax.yaml
+@@ -1,23 +1,23 @@
+ seed_everything: 42
++ckpt_path: null
+ 
+ # ---------------------------- TRAINER -------------------------------------------
+ trainer:
+   default_root_dir: ${oc.env:OUTPUT_DIR,/home/t-tungnguyen/ClimaX/exps/global_forecast_climax}
+ 
+-  precision: 16
++  precision: 16-mixed
+ 
+-  gpus: null
++  devices: 1
+   num_nodes: 1
+   accelerator: gpu
+-  strategy: ddp
++  strategy: auto
+ 
+   min_epochs: 1
+   max_epochs: 100
+   enable_progress_bar: true
+ 
+-  sync_batchnorm: True
++  sync_batchnorm: False
+   enable_checkpointing: True
+-  resume_from_checkpoint: null
+ 
+   # debugging
+   fast_dev_run: false
+diff --git a/configs/pretrain_climax.yaml b/configs/pretrain_climax.yaml
+index b63dd3e..39bae08 100644
+--- a/configs/pretrain_climax.yaml
++++ b/configs/pretrain_climax.yaml
+@@ -1,23 +1,23 @@
+ seed_everything: 42
++ckpt_path: null
+ 
+ # ---------------------------- TRAINER -------------------------------------------
+ trainer:
+   default_root_dir: ${oc.env:OUTPUT_DIR,/home/t-tungnguyen/ClimaX/exps/pretrain_climax}
+ 
+-  precision: 16
++  precision: 16-mixed
+ 
+-  gpus: null
++  devices: 1
+   num_nodes: 1
+   accelerator: gpu
+-  strategy: ddp
++  strategy: auto
+ 
+   min_epochs: 1
+   max_epochs: 100
+   enable_progress_bar: true
+ 
+-  sync_batchnorm: True
++  sync_batchnorm: False
+   enable_checkpointing: True
+-  resume_from_checkpoint: null
+ 
+   limit_val_batches: 0
+   num_sanity_val_steps: 0
+diff --git a/configs/regional_forecast_climax.yaml b/configs/regional_forecast_climax.yaml
+index fe38f95..99d823e 100644
+--- a/configs/regional_forecast_climax.yaml
++++ b/configs/regional_forecast_climax.yaml
+@@ -1,23 +1,23 @@
+ seed_everything: 42
++ckpt_path: null
+ 
+ # ---------------------------- TRAINER -------------------------------------------
+ trainer:
+   default_root_dir: ${oc.env:OUTPUT_DIR,/home/t-tungnguyen/ClimaX/exps/regional_forecast_climax}
+ 
+-  precision: 16
++  precision: 16-mixed
+ 
+-  gpus: null
++  devices: 1
+   num_nodes: 1
+   accelerator: gpu
+-  strategy: ddp
++  strategy: auto
+ 
+   min_epochs: 1
+   max_epochs: 100
+   enable_progress_bar: true
+ 
+-  sync_batchnorm: True
++  sync_batchnorm: False
+   enable_checkpointing: True
+-  resume_from_checkpoint: null
+ 
+   # debugging
+   fast_dev_run: false
+diff --git a/src/climax/arch.py b/src/climax/arch.py
+index 001c4c0..ffa2eaa 100644
+--- a/src/climax/arch.py
++++ b/src/climax/arch.py
+@@ -6,7 +6,8 @@ from functools import lru_cache
+ import numpy as np
+ import torch
+ import torch.nn as nn
+-from timm.models.vision_transformer import Block, PatchEmbed, trunc_normal_
++from timm.layers import PatchEmbed, trunc_normal_
++from timm.models.vision_transformer import Block
+ 
+ from climax.utils.pos_embed import (
+     get_1d_sincos_pos_embed_from_grid,
+@@ -91,7 +92,7 @@ class ClimaX(nn.Module):
+                     qkv_bias=True,
+                     drop_path=dpr[i],
+                     norm_layer=nn.LayerNorm,
+-                    drop=drop_rate,
++                    proj_drop=drop_rate,
+                 )
+                 for i in range(depth)
+             ]
+@@ -192,7 +193,7 @@ class ClimaX(nn.Module):
+ 
+         var_query = self.var_query.repeat_interleave(x.shape[0], dim=0)
+         x, _ = self.var_agg(var_query, x, x)  # BxL, D
+-        x = x.squeeze()
++        x = x.squeeze(1)
+ 
+         x = x.unflatten(dim=0, sizes=(b, l))  # B, L, D
+         return x
+diff --git a/src/climax/climate_projection/module.py b/src/climax/climate_projection/module.py
+index 9eaee8a..ba48527 100644
+--- a/src/climax/climate_projection/module.py
++++ b/src/climax/climate_projection/module.py
+@@ -51,27 +51,30 @@ class ClimateProjectionModule(LightningModule):
+ 
+     def load_mae_weights(self, pretrained_path):
+         if pretrained_path.startswith("http"):
+-            checkpoint = torch.hub.load_state_dict_from_url(pretrained_path, map_location=torch.device("cpu"))
++            checkpoint = torch.hub.load_state_dict_from_url(pretrained_path, map_location="cpu", weights_only=True)
+         else:
+-            checkpoint = torch.load(pretrained_path, map_location=torch.device("cpu"))
++            checkpoint = torch.load(pretrained_path, map_location="cpu", weights_only=True)
+ 
+         print("Loading pre-trained checkpoint from: %s" % pretrained_path)
+-        checkpoint_model = checkpoint["state_dict"]
++        checkpoint_model = dict(checkpoint["state_dict"])
++        if any(k.startswith("net.pretrained_backbone.") for k in checkpoint_model):
++            raise ValueError("ClimaX v2 checkpoints require the v2 architecture; this loader supports v1.")
+         # interpolate positional embedding
+         interpolate_pos_embed(self.net, checkpoint_model, new_size=self.net.img_size)
+ 
+         state_dict = self.state_dict()
+         if self.net.parallel_patch_embed:
+-            if "token_embeds.proj_weights" not in checkpoint_model.keys():
++            if "net.token_embeds.proj_weights" not in checkpoint_model:
+                 raise ValueError(
+                     "Pretrained checkpoint does not have token_embeds.proj_weights for parallel processing. Please convert the checkpoints first or disable parallel patch_embed tokenization."
+                 )
+         
+         for k in list(checkpoint_model.keys()):
+             if "channel" in k:
+-                checkpoint_model[k.replace("channel", "var")] = checkpoint_model[k]
+-                del checkpoint_model[k]
+-            
++                new_key = k.replace("channel", "var")
++                checkpoint_model[new_key] = checkpoint_model.pop(k)
++                k = new_key
++
+             if 'token_embeds' in k or 'head' in k: # initialize embedding from scratch
+                 print(f"Removing key {k} from pretrained checkpoint")
+                 del checkpoint_model[k]
+@@ -82,6 +85,9 @@ class ClimateProjectionModule(LightningModule):
+                 print(f"Removing key {k} from pretrained checkpoint")
+                 del checkpoint_model[k]
+ 
++        if not any(k.startswith("net.blocks.") for k in checkpoint_model):
++            raise ValueError("Pretrained checkpoint has no compatible ClimaX transformer weights.")
++
+         # load pre-trained model
+         msg = self.load_state_dict(checkpoint_model, strict=False)
+         print(msg)
+diff --git a/src/climax/climate_projection/train.py b/src/climax/climate_projection/train.py
+index 37c47e9..dff881d 100644
+--- a/src/climax/climate_projection/train.py
++++ b/src/climax/climate_projection/train.py
+@@ -3,20 +3,19 @@
+ 
+ import os
+ 
+-from pytorch_lightning.cli import LightningCLI
++from climax.utils.cli import ClimaXCLI
+ from climax.climate_projection.module import ClimateProjectionModule
+ from climax.climate_projection.datamodule import ClimateBenchDataModule
+ 
+ 
+ def main():
+     # Initialize Lightning with the model and data modules, and instruct it to parse the config yml
+-    cli = LightningCLI(
++    cli = ClimaXCLI(
+         model_class=ClimateProjectionModule,
+         datamodule_class=ClimateBenchDataModule,
+         seed_everything_default=42,
+-        save_config_overwrite=True,
++        save_config_kwargs={"overwrite": True},
+         run=False,
+-        # auto_registry=True,
+         parser_kwargs={"parser_mode": "omegaconf", "error_handler": None},
+     )
+     os.makedirs(cli.trainer.default_root_dir, exist_ok=True)
+@@ -31,11 +30,11 @@ def main():
+     cli.model.set_test_clim(cli.datamodule.get_test_clim())
+ 
+     # fit() runs the training
+-    cli.trainer.fit(cli.model, datamodule=cli.datamodule)
++    cli.trainer.fit(cli.model, datamodule=cli.datamodule, ckpt_path=cli.config.ckpt_path)
+ 
+     # test the trained model
+     cli.trainer.test(cli.model, datamodule=cli.datamodule, ckpt_path='best')
+ 
+ 
+ if __name__ == "__main__":
+-    main()
+\ No newline at end of file
++    main()
+diff --git a/src/climax/global_forecast/datamodule.py b/src/climax/global_forecast/datamodule.py
+index 317387c..6319943 100644
+--- a/src/climax/global_forecast/datamodule.py
++++ b/src/climax/global_forecast/datamodule.py
+@@ -6,7 +6,7 @@ from typing import Optional
+ 
+ import numpy as np
+ import torch
+-import torchdata.datapipes as dp
++from torch.utils.data import datapipes as dp
+ from pytorch_lightning import LightningDataModule
+ from torch.utils.data import DataLoader, IterableDataset
+ from torchvision.transforms import transforms
+diff --git a/src/climax/global_forecast/module.py b/src/climax/global_forecast/module.py
+index 68997c8..d6a9139 100644
+--- a/src/climax/global_forecast/module.py
++++ b/src/climax/global_forecast/module.py
+@@ -56,17 +56,19 @@ class GlobalForecastModule(LightningModule):
+ 
+     def load_pretrained_weights(self, pretrained_path):
+         if pretrained_path.startswith("http"):
+-            checkpoint = torch.hub.load_state_dict_from_url(pretrained_path)
++            checkpoint = torch.hub.load_state_dict_from_url(pretrained_path, map_location="cpu", weights_only=True)
+         else:
+-            checkpoint = torch.load(pretrained_path, map_location=torch.device("cpu"))
++            checkpoint = torch.load(pretrained_path, map_location="cpu", weights_only=True)
+         print("Loading pre-trained checkpoint from: %s" % pretrained_path)
+-        checkpoint_model = checkpoint["state_dict"]
++        checkpoint_model = dict(checkpoint["state_dict"])
++        if any(k.startswith("net.pretrained_backbone.") for k in checkpoint_model):
++            raise ValueError("ClimaX v2 checkpoints require the v2 architecture; this loader supports v1.")
+         # interpolate positional embedding
+         interpolate_pos_embed(self.net, checkpoint_model, new_size=self.net.img_size)
+ 
+         state_dict = self.state_dict()
+         if self.net.parallel_patch_embed:
+-            if "token_embeds.proj_weights" not in checkpoint_model.keys():
++            if "net.token_embeds.proj_weights" not in checkpoint_model:
+                 raise ValueError(
+                     "Pretrained checkpoint does not have token_embeds.proj_weights for parallel processing. Please convert the checkpoints first or disable parallel patch_embed tokenization."
+                 )
+@@ -81,6 +83,9 @@ class GlobalForecastModule(LightningModule):
+                 print(f"Removing key {k} from pretrained checkpoint")
+                 del checkpoint_model[k]
+ 
++        if not any(k.startswith("net.blocks.") for k in checkpoint_model):
++            raise ValueError("Pretrained checkpoint has no compatible ClimaX transformer weights.")
++
+         # load pre-trained model
+         msg = self.load_state_dict(checkpoint_model, strict=False)
+         print(msg)
+diff --git a/src/climax/global_forecast/train.py b/src/climax/global_forecast/train.py
+index 79927f3..8acdb9b 100644
+--- a/src/climax/global_forecast/train.py
++++ b/src/climax/global_forecast/train.py
+@@ -5,18 +5,17 @@ import os
+ 
+ from climax.global_forecast.datamodule import GlobalForecastDataModule
+ from climax.global_forecast.module import GlobalForecastModule
+-from pytorch_lightning.cli import LightningCLI
++from climax.utils.cli import ClimaXCLI
+ 
+ 
+ def main():
+     # Initialize Lightning with the model and data modules, and instruct it to parse the config yml
+-    cli = LightningCLI(
++    cli = ClimaXCLI(
+         model_class=GlobalForecastModule,
+         datamodule_class=GlobalForecastDataModule,
+         seed_everything_default=42,
+-        save_config_overwrite=True,
++        save_config_kwargs={"overwrite": True},
+         run=False,
+-        auto_registry=True,
+         parser_kwargs={"parser_mode": "omegaconf", "error_handler": None},
+     )
+     os.makedirs(cli.trainer.default_root_dir, exist_ok=True)
+@@ -31,7 +30,7 @@ def main():
+     cli.model.set_test_clim(cli.datamodule.test_clim)
+ 
+     # fit() runs the training
+-    cli.trainer.fit(cli.model, datamodule=cli.datamodule)
++    cli.trainer.fit(cli.model, datamodule=cli.datamodule, ckpt_path=cli.config.ckpt_path)
+ 
+     # test the trained model
+     cli.trainer.test(cli.model, datamodule=cli.datamodule, ckpt_path="best")
+diff --git a/src/climax/parallelpatchembed.py b/src/climax/parallelpatchembed.py
+index 0db7aa5..2e450a8 100644
+--- a/src/climax/parallelpatchembed.py
++++ b/src/climax/parallelpatchembed.py
+@@ -2,7 +2,7 @@ import math
+ 
+ import torch
+ import torch.nn.functional as F
+-from timm.models.layers.helpers import to_2tuple
++from timm.layers import to_2tuple
+ from torch import nn
+ 
+ 
+diff --git a/src/climax/pretrain/datamodule.py b/src/climax/pretrain/datamodule.py
+index 0604053..c6f2e90 100644
+--- a/src/climax/pretrain/datamodule.py
++++ b/src/climax/pretrain/datamodule.py
+@@ -6,7 +6,7 @@ from typing import Dict, Optional
+ 
+ import numpy as np
+ import torch
+-import torchdata.datapipes as dp
++from torch.utils.data import datapipes as dp
+ from pytorch_lightning import LightningDataModule
+ from torch.utils.data import DataLoader
+ from torchvision.transforms import transforms
+@@ -152,7 +152,8 @@ class MultiSourceDataModule(LightningDataModule):
+                                 variables=variables,
+                                 out_variables=out_variables,
+                                 shuffle=True,
+-                                multi_dataset_training=True,
++                                multi_dataset_training=len(self.hparams.dict_root_dirs) > 1,
++                                num_nodes=len(self.hparams.dict_root_dirs),
+                             ),
+                             max_predict_range=max_predict_range,
+                             random_lead_time=random_lead_time,
+@@ -167,14 +168,14 @@ class MultiSourceDataModule(LightningDataModule):
+ 
+     def train_dataloader(self):
+         if not torch.distributed.is_initialized():
+-            raise NotImplementedError("Only support distributed training")
++            if len(self.dict_data_train) != 1:
++                raise ValueError("Multiple pretraining sources require one distributed node per source.")
++            data_train = next(iter(self.dict_data_train.values()))
+         else:
+-            node_rank = int(os.environ["NODE_RANK"])
++            node_rank = self.trainer.node_rank
+             # assert that number of datasets is the same as number of nodes
+-            num_nodes = os.environ.get("NODES", None)
+-            if num_nodes is not None:
+-                num_nodes = int(num_nodes)
+-                assert num_nodes == len(self.dict_data_train.keys())
++            if self.trainer.num_nodes != len(self.dict_data_train):
++                raise ValueError("Pretraining requires one distributed node per source.")
+ 
+             for idx, k in enumerate(self.dict_data_train.keys()):
+                 if idx == node_rank:
+diff --git a/src/climax/pretrain/dataset.py b/src/climax/pretrain/dataset.py
+index 462d151..a4dbfbb 100644
+--- a/src/climax/pretrain/dataset.py
++++ b/src/climax/pretrain/dataset.py
+@@ -1,8 +1,6 @@
+ # Copyright (c) Microsoft Corporation.
+ # Licensed under the MIT license.
+ 
+-import math
+-import os
+ import random
+ 
+ import numpy as np
+@@ -20,6 +18,7 @@ class NpyReader(IterableDataset):
+         out_variables,
+         shuffle: bool = False,
+         multi_dataset_training=False,
++        num_nodes=1,
+     ) -> None:
+         super().__init__()
+         start_idx = int(start_idx * len(file_list))
+@@ -30,36 +29,27 @@ class NpyReader(IterableDataset):
+         self.out_variables = out_variables if out_variables is not None else variables
+         self.shuffle = shuffle
+         self.multi_dataset_training = multi_dataset_training
++        self.num_nodes = num_nodes
+ 
+     def __iter__(self):
+-        if self.shuffle:
+-            random.shuffle(self.file_list)
+         worker_info = torch.utils.data.get_worker_info()
+-        if worker_info is None:
+-            iter_start = 0
+-            iter_end = len(self.file_list)
+-        else:
+-            if not torch.distributed.is_initialized():
+-                rank = 0
+-                world_size = 1
+-            else:
+-                rank = torch.distributed.get_rank()
+-                world_size = torch.distributed.get_world_size()
+-            num_workers_per_ddp = worker_info.num_workers
+-            if self.multi_dataset_training:
+-                num_nodes = int(os.environ.get("NODES", None))
+-                num_gpus_per_node = int(world_size / num_nodes)
+-                num_shards = num_workers_per_ddp * num_gpus_per_node
+-                rank = rank % num_gpus_per_node
+-            else:
+-                num_shards = num_workers_per_ddp * world_size
+-            per_worker = int(math.floor(len(self.file_list) / float(num_shards)))
+-            worker_id = rank * num_workers_per_ddp + worker_info.id
+-            iter_start = worker_id * per_worker
+-            iter_end = iter_start + per_worker
+-
+-        for idx in range(iter_start, iter_end):
+-            path = self.file_list[idx]
++        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
++        world_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
++        num_workers = worker_info.num_workers if worker_info is not None else 1
++        worker_id = worker_info.id if worker_info is not None else 0
++        if self.multi_dataset_training:
++            world_size = world_size // self.num_nodes
++            rank = rank % world_size
++        num_shards = num_workers * world_size
++        shard_id = rank * num_workers + worker_id
++        # Divide proportionally, retaining remainder files and sharding even with num_workers=0.
++        iter_start = len(self.file_list) * shard_id // num_shards
++        iter_end = len(self.file_list) * (shard_id + 1) // num_shards
++
++        file_list = self.file_list[iter_start:iter_end]
++        if self.shuffle:
++            random.shuffle(file_list)
++        for path in file_list:
+             data = np.load(path)
+             yield {k: data[k] for k in self.variables}, self.variables, self.out_variables
+ 
+@@ -84,7 +74,7 @@ class Forecast(IterableDataset):
+             inputs = x[: -self.max_predict_range]  # N, C, H, W
+ 
+             if self.random_lead_time:
+-                predict_ranges = torch.randint(low=1, high=self.max_predict_range, size=(inputs.shape[0],))
++                predict_ranges = torch.randint(low=1, high=self.max_predict_range + 1, size=(inputs.shape[0],))
+             else:
+                 predict_ranges = torch.ones(inputs.shape[0]).to(torch.long) * self.max_predict_range
+             lead_times = self.hrs_each_step * predict_ranges / 100
+diff --git a/src/climax/pretrain/train.py b/src/climax/pretrain/train.py
+index 3e62449..ab91481 100644
+--- a/src/climax/pretrain/train.py
++++ b/src/climax/pretrain/train.py
+@@ -3,7 +3,7 @@
+ 
+ import os
+ 
+-from pytorch_lightning.cli import LightningCLI
++from climax.utils.cli import ClimaXCLI
+ 
+ from climax.pretrain.datamodule import MultiSourceDataModule
+ from climax.pretrain.module import PretrainModule
+@@ -11,13 +11,12 @@ from climax.pretrain.module import PretrainModule
+ 
+ def main():
+     # Initialize Lightning with the model and data modules, and instruct it to parse the config yml
+-    cli = LightningCLI(
++    cli = ClimaXCLI(
+         model_class=PretrainModule,
+         datamodule_class=MultiSourceDataModule,
+         seed_everything_default=42,
+-        save_config_overwrite=True,
++        save_config_kwargs={"overwrite": True},
+         run=False,
+-        auto_registry=True,
+         parser_kwargs={"parser_mode": "omegaconf", "error_handler": None},
+     )
+     os.makedirs(cli.trainer.default_root_dir, exist_ok=True)
+@@ -25,7 +24,7 @@ def main():
+     cli.model.set_lat_lon(*cli.datamodule.get_lat_lon())
+ 
+     # fit() runs the training
+-    cli.trainer.fit(cli.model, datamodule=cli.datamodule)
++    cli.trainer.fit(cli.model, datamodule=cli.datamodule, ckpt_path=cli.config.ckpt_path)
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/src/climax/regional_forecast/datamodule.py b/src/climax/regional_forecast/datamodule.py
+index 9a31721..d7ccace 100644
+--- a/src/climax/regional_forecast/datamodule.py
++++ b/src/climax/regional_forecast/datamodule.py
+@@ -6,7 +6,7 @@ from typing import Optional
+ 
+ import numpy as np
+ import torch
+-import torchdata.datapipes as dp
++from torch.utils.data import datapipes as dp
+ from pytorch_lightning import LightningDataModule
+ from torch.utils.data import DataLoader, IterableDataset
+ from torchvision.transforms import transforms
+diff --git a/src/climax/regional_forecast/module.py b/src/climax/regional_forecast/module.py
+index 6bd3a97..5a7ef7d 100644
+--- a/src/climax/regional_forecast/module.py
++++ b/src/climax/regional_forecast/module.py
+@@ -56,18 +56,20 @@ class RegionalForecastModule(LightningModule):
+ 
+     def load_pretrained_weights(self, pretrained_path):
+         if pretrained_path.startswith("http"):
+-            checkpoint = torch.hub.load_state_dict_from_url(pretrained_path)
++            checkpoint = torch.hub.load_state_dict_from_url(pretrained_path, map_location="cpu", weights_only=True)
+         else:
+-            checkpoint = torch.load(pretrained_path, map_location=torch.device("cpu"))
++            checkpoint = torch.load(pretrained_path, map_location="cpu", weights_only=True)
+ 
+         print("Loading pre-trained checkpoint from: %s" % pretrained_path)
+-        checkpoint_model = checkpoint["state_dict"]
++        checkpoint_model = dict(checkpoint["state_dict"])
++        if any(k.startswith("net.pretrained_backbone.") for k in checkpoint_model):
++            raise ValueError("ClimaX v2 checkpoints require the v2 architecture; this loader supports v1.")
+         # interpolate positional embedding
+         interpolate_pos_embed(self.net, checkpoint_model, new_size=self.net.img_size)
+ 
+         state_dict = self.state_dict()
+         if self.net.parallel_patch_embed:
+-            if "token_embeds.proj_weights" not in checkpoint_model.keys():
++            if "net.token_embeds.proj_weights" not in checkpoint_model:
+                 raise ValueError(
+                     "Pretrained checkpoint does not have token_embeds.proj_weights for parallel processing. Please convert the checkpoints first or disable parallel patch_embed tokenization."
+                 )
+@@ -82,6 +84,9 @@ class RegionalForecastModule(LightningModule):
+                 print(f"Removing key {k} from pretrained checkpoint")
+                 del checkpoint_model[k]
+ 
++        if not any(k.startswith("net.blocks.") for k in checkpoint_model):
++            raise ValueError("Pretrained checkpoint has no compatible ClimaX transformer weights.")
++
+         # load pre-trained model
+         msg = self.load_state_dict(checkpoint_model, strict=False)
+         print(msg)
+diff --git a/src/climax/regional_forecast/train.py b/src/climax/regional_forecast/train.py
+index 4080449..653ea3b 100644
+--- a/src/climax/regional_forecast/train.py
++++ b/src/climax/regional_forecast/train.py
+@@ -5,18 +5,17 @@ import os
+ 
+ from climax.regional_forecast.datamodule import RegionalForecastDataModule
+ from climax.regional_forecast.module import RegionalForecastModule
+-from pytorch_lightning.cli import LightningCLI
++from climax.utils.cli import ClimaXCLI
+ 
+ 
+ def main():
+     # Initialize Lightning with the model and data modules, and instruct it to parse the config yml
+-    cli = LightningCLI(
++    cli = ClimaXCLI(
+         model_class=RegionalForecastModule,
+         datamodule_class=RegionalForecastDataModule,
+         seed_everything_default=42,
+-        save_config_overwrite=True,
++        save_config_kwargs={"overwrite": True},
+         run=False,
+-        auto_registry=True,
+         parser_kwargs={"parser_mode": "omegaconf", "error_handler": None},
+     )
+     os.makedirs(cli.trainer.default_root_dir, exist_ok=True)
+@@ -33,7 +32,7 @@ def main():
+     cli.model.set_test_clim(cli.datamodule.test_clim)
+ 
+     # fit() runs the training
+-    cli.trainer.fit(cli.model, datamodule=cli.datamodule)
++    cli.trainer.fit(cli.model, datamodule=cli.datamodule, ckpt_path=cli.config.ckpt_path)
+ 
+     # test the trained model
+     cli.trainer.test(cli.model, datamodule=cli.datamodule, ckpt_path="best")
+diff --git a/src/climax/utils/pos_embed.py b/src/climax/utils/pos_embed.py
+index 707ce4b..45bdc8b 100644
+--- a/src/climax/utils/pos_embed.py
++++ b/src/climax/utils/pos_embed.py
+@@ -54,7 +54,7 @@ def get_1d_sincos_pos_embed_from_grid(embed_dim, pos):
+     out: (M, D)
+     """
+     assert embed_dim % 2 == 0
+-    omega = np.arange(embed_dim // 2, dtype=np.float)
++    omega = np.arange(embed_dim // 2, dtype=np.float64)
+     omega /= embed_dim / 2.0
+     omega = 1.0 / 10000**omega  # (D/2,)
+ 
+@@ -86,7 +86,7 @@ def interpolate_pos_embed(model, checkpoint_model, new_size=(64, 128)):
+         new_size = (new_size[0] // patch_size, new_size[1] // patch_size)
+         # print (orig_size)
+         # print (new_size)
+-        if orig_size[0] != new_size[0]:
++        if orig_size != new_size:
+             print("Interpolate PEs from %dx%d to %dx%d" % (orig_size[0], orig_size[1], new_size[0], new_size[1]))
+             pos_tokens = pos_embed_checkpoint.reshape(-1, orig_size[0], orig_size[1], embedding_size).permute(
+                 0, 3, 1, 2
+diff --git a/src/climax/utils/cli.py b/src/climax/utils/cli.py
+new file mode 100644
+index 0000000..ef5aa6a
+--- /dev/null
++++ b/src/climax/utils/cli.py
+@@ -0,0 +1,14 @@
++# Copyright (c) Microsoft Corporation.
++# Licensed under the MIT license.
++
++from pytorch_lightning.cli import LightningCLI
++
++
++class ClimaXCLI(LightningCLI):
++    """Expose resume checkpoints for the launchers that call Trainer.fit manually."""
++
++    def add_arguments_to_parser(self, parser):
++        parser.add_argument(
++            "--ckpt_path", type=str, default=None,
++            help="Full Lightning checkpoint to resume training (not pretrained weights).",
++        )
